@@ -18,12 +18,20 @@ export async function transcribeStream(audioStream, userId) {
   // Decode Opus -> PCM (16-bit signed LE, 48kHz, 2ch)
   const decoder = new prism.opus.Decoder({ rate: 48000, channels: 2, frameSize: 960 });
 
-  await new Promise((resolve, reject) => {
+  await new Promise((resolve) => {
     audioStream.pipe(decoder);
     decoder.on('data', (chunk) => chunks.push(chunk));
     decoder.on('end', resolve);
-    decoder.on('error', reject);
-    audioStream.on('error', reject);
+    // Resolve (not reject) on stream/decoder errors — decryption failures on Discord
+    // silence/keepalive packets are expected and should not abort the transcription.
+    decoder.on('error', (err) => {
+      console.debug(`[buffered] Decoder error (ignored): ${err.message}`);
+      resolve();
+    });
+    audioStream.on('error', (err) => {
+      console.debug(`[buffered] Audio stream error (ignored): ${err.message}`);
+      resolve();
+    });
   });
 
   if (chunks.length === 0) return null;

@@ -1,9 +1,10 @@
 import 'dotenv/config';
-import { Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder, ActivityType } from 'discord.js';
+import { Client, GatewayIntentBits, Events, REST, Routes, SlashCommandBuilder, ActivityType, AttachmentBuilder } from 'discord.js';
 import { joinVoiceChannel, getVoiceConnection, EndBehaviorType, VoiceConnectionStatus } from '@discordjs/voice';
 import { transcribeStream } from './transcribe.js';
 import { createRealtimeSession, streamToGladia } from './transcribe-realtime.js';
 import { SpeakerManager } from './SpeakerManager.js';
+import { getSessionTranscripts } from './db.js';
 
 const SPEAKING_TIMEOUT_MS = 15_000; // drop a user's session if audio hangs >15s
 
@@ -93,6 +94,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         mode,
         voiceChannelName: voiceChannel.name,
         textChannel: interaction.channel,
+        sessionStart: new Date().toISOString(),
       });
       updatePresence();
 
@@ -129,13 +131,55 @@ client.on(Events.InteractionCreate, async (interaction) => {
   if (interaction.commandName === 'leave') {
     const connection = getVoiceConnection(interaction.guild.id);
     if (connection) {
+      const session = guildSessions.get(interaction.guild.id);
+      await interaction.deferReply();
+      await postSessionDump(session, interaction.guild);
       teardown(interaction.guild.id);
       connection.destroy();
-      return interaction.reply('Left the voice channel.');
+      return interaction.editReply('Left the voice channel. Session transcript posted above ⬆️');
     }
     return interaction.reply({ content: 'I am not in a voice channel.', ephemeral: true });
   }
 });
+
+async function postSessionDump(session, guild) {
+  if (!session) return;
+  const rows = getSessionTranscripts({
+    guildId: guild.id,
+    channelId: session.textChannel.id,
+    since: session.sessionStart,
+  });
+
+  if (rows.length === 0) {
+    await session.textChannel.send('📋 No transcripts were recorded this session.').catch(() => {});
+    return;
+  }
+
+  // Resolve usernames for a readable file
+  const userCache = new Map();
+  const lines = await Promise.all(rows.map(async ({ user_id, text, created_at }) => {
+    if (!userCache.has(user_id)) {
+      const member = await guild.members.fetch(user_id).catch(() => null);
+      userCache.set(user_id, member?.displayName ?? user_id);
+    }
+    const time = new Date(created_at).toLocaleTimeString('en-US', { hour12: false });
+    return `[${time}] ${userCache.get(user_id)}: ${text}`;
+  }));
+
+  const date = new Date(session.sessionStart).toISOString().slice(0, 10);
+  const filename = `transcript-${date}-${session.voiceChannelName.replace(/\s+/g, '_')}.txt`;
+  const content = [
+    `Session: ${session.voiceChannelName}`,
+    `Date:    ${session.sessionStart}`,
+    `Mode:    ${session.mode}`,
+    `Lines:   ${lines.length}`,
+    '─'.repeat(60),
+    ...lines,
+  ].join('\n');
+
+  const attachment = new AttachmentBuilder(Buffer.from(content, 'utf-8'), { name: filename });
+  await session.textChannel.send({ content: '📋 **Session transcript:**', files: [attachment] }).catch(() => {});
+}
 
 function teardown(guildId) {
   const session = guildSessions.get(guildId);
@@ -164,12 +208,16 @@ function listenForSpeechBuffered(connection, manager) {
       manager.release(userId);
     }, SPEAKING_TIMEOUT_MS);
 
-    audioStream.on('end', () => { clearTimeout(timeout); manager.release(userId); });
-    audioStream.on('error', () => { clearTimeout(timeout); manager.release(userId); });
-
+    // Release is handled exclusively by the promise chain to avoid double-release.
+    // transcribeStream resolves (never rejects) on stream/decryption errors.
     transcribeStream(audioStream, userId)
-      .then((transcript) => manager.postFinal(userId, transcript))
+      .then((transcript) => {
+        clearTimeout(timeout);
+        manager.release(userId);
+        return manager.postFinal(userId, transcript);
+      })
       .catch((err) => {
+        clearTimeout(timeout);
         console.error('[buffered] Transcription error:', err.message);
         manager.release(userId);
       });
