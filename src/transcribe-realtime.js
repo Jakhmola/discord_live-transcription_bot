@@ -6,7 +6,7 @@ const GLADIA_API_KEY = process.env.GLADIA_API_KEY;
 
 /**
  * Initialises a Gladia live-streaming session.
- * @param {(text: string) => void} onTranscript - Called for each final transcript
+ * @param {(text: string, isFinal: boolean) => void} onTranscript - Called for interim and final transcripts
  * @returns {Promise<{sendAudio: (buf: Buffer) => void, stop: () => void}>}
  */
 export async function createRealtimeSession(onTranscript) {
@@ -31,8 +31,10 @@ export async function createRealtimeSession(onTranscript) {
   ws.on('message', (raw) => {
     try {
       const msg = JSON.parse(raw);
-      if (msg.type === 'transcript' && msg.data?.is_final && msg.data?.utterance?.text?.trim()) {
-        onTranscript(msg.data.utterance.text.trim());
+      if (msg.type === 'transcript' && msg.data?.utterance?.text?.trim()) {
+        const text = msg.data.utterance.text.trim();
+        const isFinal = msg.data.is_final === true;
+        onTranscript(text, isFinal);
       }
     } catch { /* ignore malformed frames */ }
   });
